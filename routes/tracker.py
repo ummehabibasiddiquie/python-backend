@@ -197,6 +197,29 @@ def can_access_task_eod_report(role_context: dict) -> bool:
     return True
 
 
+def can_manage_agent_tracker_without_clock(role_context: dict | None) -> bool:
+    """
+    Super Admin / Admin / Project Manager / Assistant Manager may add or edit
+    any agent's tracker without that agent (or themselves) being clocked in.
+    QA and Agent still follow the clock rules.
+    """
+    if not role_context:
+        return False
+    try:
+        role_id = int(role_context.get("user_role_id") or 0)
+    except (TypeError, ValueError):
+        role_id = 0
+    if role_id in (1, 2, 3, 4):  # super admin, admin, PM, AM
+        return True
+    role_name = (role_context.get("user_role_name") or "").strip().lower()
+    return role_name in (
+        "super admin",
+        "admin",
+        "project manager",
+        "assistant manager",
+    )
+
+
 def normalize_eod_column_name(name) -> str:
     """
     Normalize Excel/CSV headers so visually identical names merge correctly.
@@ -416,6 +439,8 @@ def add_tracker():
 
     try:
         actor_id = form.get("logged_in_user_id")
+        actor_ctx = None
+        manager_bypass_clock = False
         if actor_id:
             actor_ctx = get_role_context(cursor, int(actor_id))
             read_only_err = reject_if_read_only(
@@ -428,6 +453,7 @@ def add_tracker():
             )
             if ops_err:
                 return ops_err
+            manager_bypass_clock = can_manage_agent_tracker_without_clock(actor_ctx)
         # --- validate task + get task_target
         cursor.execute("SELECT task_target, task_name FROM task WHERE task_id=%s", (task_id,))
         task_row = cursor.fetchone()
@@ -529,44 +555,51 @@ def add_tracker():
         clock_in_at = None
         clock_out_at = None
         worked_hours = None
-        nofile_ok = is_nofile_clock_project(project_id=project_id, cursor=cursor)
-        has_tracker_file = bool(tracker_file)
-        clock_session = session_row(cursor, user_id)
-        if not clock_session or not clock_session.get("clock_in_at"):
-            if new_file_saved:
-                safe_delete_cloudinary_tracker(new_file_saved)
-            return api_response(400, "Clock in before adding a tracker for this project and task")
-        if int(clock_session.get("project_id") or 0) != project_id or int(clock_session.get("task_id") or 0) != task_id:
-            if new_file_saved:
-                safe_delete_cloudinary_tracker(new_file_saved)
-            return api_response(400, "This tracker must match the project and task you clocked in on")
-
-        # Normal projects: no-file submit while clocked in keeps the session open (hourly).
-        # File submit (any project) or Training/Sample submit ends the session.
-        end_session = has_tracker_file or nofile_ok
-        if not end_session and clock_session.get("clock_out_at"):
-            # Already clocked out on a normal project without a file — require a file to finish.
-            if new_file_saved:
-                safe_delete_cloudinary_tracker(new_file_saved)
-            return api_response(400, "Upload a production file to finish and save this clocked-out session")
-
         worked_minutes = None
-        if end_session:
-            clock_in_at = clock_session.get("clock_in_at")
-            clock_out_at = clock_session.get("clock_out_at")
-            worked_hours = clock_session.get("worked_hours")
-            worked_minutes = clock_session.get("worked_minutes")
-            if not clock_out_at:
-                out_s = now_ist().strftime("%Y-%m-%d %H:%M:%S")
-                elapsed = clock_elapsed(clock_in_at, out_s)
-                worked_hours = elapsed["worked_hours"]
-                worked_minutes = elapsed["worked_minutes"]
-                clock_out_at = out_s
-            elif worked_minutes is None and worked_hours is not None:
-                try:
-                    worked_minutes = int(round(float(worked_hours) * 60))
-                except (TypeError, ValueError):
-                    worked_minutes = None
+        end_session = False
+
+        if manager_bypass_clock:
+            # Admin / Super Admin / PM / AM: add for any agent with no clock session required.
+            # Do not touch the agent's open clock session.
+            end_session = False
+        else:
+            nofile_ok = is_nofile_clock_project(project_id=project_id, cursor=cursor)
+            has_tracker_file = bool(tracker_file)
+            clock_session = session_row(cursor, user_id)
+            if not clock_session or not clock_session.get("clock_in_at"):
+                if new_file_saved:
+                    safe_delete_cloudinary_tracker(new_file_saved)
+                return api_response(400, "Clock in before adding a tracker for this project and task")
+            if int(clock_session.get("project_id") or 0) != project_id or int(clock_session.get("task_id") or 0) != task_id:
+                if new_file_saved:
+                    safe_delete_cloudinary_tracker(new_file_saved)
+                return api_response(400, "This tracker must match the project and task you clocked in on")
+
+            # Normal projects: no-file submit while clocked in keeps the session open (hourly).
+            # File submit (any project) or Training/Sample submit ends the session.
+            end_session = has_tracker_file or nofile_ok
+            if not end_session and clock_session.get("clock_out_at"):
+                # Already clocked out on a normal project without a file — require a file to finish.
+                if new_file_saved:
+                    safe_delete_cloudinary_tracker(new_file_saved)
+                return api_response(400, "Upload a production file to finish and save this clocked-out session")
+
+            if end_session:
+                clock_in_at = clock_session.get("clock_in_at")
+                clock_out_at = clock_session.get("clock_out_at")
+                worked_hours = clock_session.get("worked_hours")
+                worked_minutes = clock_session.get("worked_minutes")
+                if not clock_out_at:
+                    out_s = now_ist().strftime("%Y-%m-%d %H:%M:%S")
+                    elapsed = clock_elapsed(clock_in_at, out_s)
+                    worked_hours = elapsed["worked_hours"]
+                    worked_minutes = elapsed["worked_minutes"]
+                    clock_out_at = out_s
+                elif worked_minutes is None and worked_hours is not None:
+                    try:
+                        worked_minutes = int(round(float(worked_hours) * 60))
+                    except (TypeError, ValueError):
+                        worked_minutes = None
 
         cursor.execute(
             """
@@ -583,7 +616,7 @@ def add_tracker():
             ),
         )
         tracker_id = cursor.lastrowid
-        if end_session:
+        if end_session and not manager_bypass_clock:
             cursor.execute("DELETE FROM tracker_clock_session WHERE user_id=%s", (user_id,))
         work_dt = _parse_tracker_date_source(now_str)
         sync_auto_qc_score_for_day(cursor, user_id, work_dt or now_str)
@@ -668,9 +701,11 @@ def update_tracker():
             )
             if ops_err:
                 return ops_err
-            lock_err = reject_if_clock_locked(cursor, int(actor_id))
-            if lock_err:
-                return lock_err
+            # Admin / Super Admin / PM / AM can edit without being clocked in.
+            if not can_manage_agent_tracker_without_clock(actor_ctx):
+                lock_err = reject_if_clock_locked(cursor, int(actor_id))
+                if lock_err:
+                    return lock_err
 
         old_file = tracker.get("tracker_file")  # may be filename OR url/path
 
@@ -905,9 +940,11 @@ def delete_tracker():
             )
             if ops_err:
                 return ops_err
-            lock_err = reject_if_clock_locked(cursor, int(actor_id))
-            if lock_err:
-                return lock_err
+            # Admin / Super Admin / PM / AM can delete without being clocked in.
+            if not can_manage_agent_tracker_without_clock(actor_ctx):
+                lock_err = reject_if_clock_locked(cursor, int(actor_id))
+                if lock_err:
+                    return lock_err
 
             if int(actor_id) == int(tracker["user_id"]) and not _agent_can_delete_own_tracker(
                 tracker.get("date_time"), tracker.get("shift")
