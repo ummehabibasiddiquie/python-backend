@@ -6,13 +6,16 @@ from config import get_db_connection
 from utils.response import api_response
 from utils.roster_helpers import get_role_context, reject_if_operations, reject_if_read_only
 from utils.tracker_clock import (
+    DAY_TARGET_HOURS,
+    DAY_TARGET_MINUTES,
+    clock_elapsed,
     ensure_clock_session_table,
-    is_clock_exempt_project,
-    nearest_worked_hours,
+    ensure_tracker_clock_columns,
+    format_duration_label,
     serialize_session,
     session_row,
 )
-from utils.time_ist import now_ist
+from utils.time_ist import now_ist, today_str as ist_today_str
 
 tracker_clock_bp = Blueprint("tracker_clock", __name__)
 
@@ -73,7 +76,7 @@ def clock_status():
                 file_at.append(stamp.strftime("%Y-%m-%d %H:%M:%S") if hasattr(stamp, "strftime") else str(stamp)[:19])
         conn.commit()
         return api_response(200, "Clock session", {
-            "session": serialize_session(session_row(cursor, user_id)),
+            "session": serialize_session(session_row(cursor, user_id), cursor),
             "file_at": file_at,
         })
     except Exception as exc:
@@ -108,17 +111,15 @@ def clock_in():
         ops_err = reject_if_operations(ctx.get("user_role_name"), ctx.get("user_role_id"))
         if ops_err:
             return ops_err
-        if is_clock_exempt_project(project_id=project_id, cursor=cursor):
-            return api_response(400, "Clock-in is not used for Training and Sample. Add the tracker as usual.")
         ensure_clock_session_table(cursor)
         existing = session_row(cursor, user_id)
         if existing and existing.get("clock_in_at") and not existing.get("clock_out_at"):
-            return api_response(400, "You are already clocked in", {"session": serialize_session(existing)})
+            return api_response(400, "You are already clocked in", {"session": serialize_session(existing, cursor)})
         if existing and existing.get("clock_out_at"):
             return api_response(
                 400,
                 "Clocked-out session is waiting to be submitted. Submit that tracker first.",
-                {"session": serialize_session(existing)},
+                {"session": serialize_session(existing, cursor)},
             )
         cursor.execute("SELECT task_id FROM task WHERE task_id=%s", (task_id,))
         if not cursor.fetchone():
@@ -133,7 +134,7 @@ def clock_in():
             (user_id, project_id, task_id, shift, now, now),
         )
         conn.commit()
-        return api_response(200, "Clocked in", {"session": serialize_session(session_row(cursor, user_id))})
+        return api_response(200, "Clocked in", {"session": serialize_session(session_row(cursor, user_id), cursor)})
     except Exception as exc:
         conn.rollback()
         return api_response(500, f"Failed to clock in: {exc}")
@@ -160,22 +161,163 @@ def clock_out():
         if not existing or not existing.get("clock_in_at"):
             return api_response(400, "You are not clocked in")
         if existing.get("clock_out_at"):
-            return api_response(200, "Already clocked out", {"session": serialize_session(existing)})
+            return api_response(200, "Already clocked out", {"session": serialize_session(existing, cursor)})
         now_s = now_ist().strftime("%Y-%m-%d %H:%M:%S")
-        hours = nearest_worked_hours(existing["clock_in_at"], now_s)
+        elapsed = clock_elapsed(existing["clock_in_at"], now_s)
         cursor.execute(
             """
             UPDATE tracker_clock_session
-            SET clock_out_at=%s, worked_hours=%s, updated_at=%s
+            SET clock_out_at=%s, worked_hours=%s, worked_minutes=%s, updated_at=%s
             WHERE user_id=%s
             """,
-            (now_s, hours, now_s, user_id),
+            (now_s, elapsed["worked_hours"], elapsed["worked_minutes"], now_s, user_id),
         )
         conn.commit()
-        return api_response(200, "Clocked out", {"session": serialize_session(session_row(cursor, user_id))})
+        return api_response(200, "Clocked out", {"session": serialize_session(session_row(cursor, user_id), cursor)})
     except Exception as exc:
         conn.rollback()
         return api_response(500, f"Failed to clock out: {exc}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+def _duration_payload(total_minutes: int) -> dict:
+    mins = max(0, int(total_minutes or 0))
+    return {
+        "worked_minutes": mins,
+        "worked_hours": round(mins / 60.0, 2),
+        "duration_label": format_duration_label(mins),
+    }
+
+
+@tracker_clock_bp.route("/utilization", methods=["POST"])
+def clock_utilization():
+    """Today's (IST) 9h utilization for the logged-in agent, by project/task (hour + minute)."""
+    data = request.get_json(silent=True) or {}
+    user_id, err = _user_id(data)
+    if err:
+        return err
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        ensure_clock_session_table(cursor)
+        ensure_tracker_clock_columns(cursor)
+        today = ist_today_str()
+        cursor.execute(
+            """
+            SELECT
+                twt.project_id,
+                p.project_name,
+                twt.task_id,
+                t.task_name,
+                SUM(
+                    COALESCE(
+                        twt.worked_minutes,
+                        ROUND(COALESCE(twt.worked_hours, 0) * 60)
+                    )
+                ) AS worked_minutes,
+                MIN(twt.clock_in_at) AS clock_in_at,
+                MAX(twt.clock_out_at) AS clock_out_at
+            FROM task_work_tracker twt
+            LEFT JOIN project p ON p.project_id = twt.project_id
+            LEFT JOIN task t ON t.task_id = twt.task_id
+            WHERE twt.user_id = %s
+              AND twt.is_active = 1
+              AND (twt.worked_minutes IS NOT NULL OR twt.worked_hours IS NOT NULL)
+              AND DATE(COALESCE(twt.clock_out_at, twt.updated_date, twt.date_time)) = %s
+            GROUP BY twt.project_id, p.project_name, twt.task_id, t.task_name
+            ORDER BY worked_minutes DESC, p.project_name, t.task_name
+            """,
+            (user_id, today),
+        )
+        rows = []
+        used_minutes = 0
+
+        def fmt(val):
+            if val is None:
+                return None
+            if hasattr(val, "strftime"):
+                return val.strftime("%Y-%m-%d %H:%M:%S")
+            return str(val)[:19]
+
+        for row in cursor.fetchall() or []:
+            mins = int(row.get("worked_minutes") or 0)
+            used_minutes += mins
+            dur = _duration_payload(mins)
+            rows.append(
+                {
+                    "project_id": row.get("project_id"),
+                    "project_name": row.get("project_name"),
+                    "task_id": row.get("task_id"),
+                    "task_name": row.get("task_name"),
+                    "worked_hours": dur["worked_hours"],
+                    "worked_minutes": dur["worked_minutes"],
+                    "duration_label": dur["duration_label"],
+                    "clock_in_at": fmt(row.get("clock_in_at")),
+                    "clock_out_at": fmt(row.get("clock_out_at")),
+                    "is_open": False,
+                }
+            )
+
+        open_session = None
+        session = session_row(cursor, user_id)
+        if session and session.get("clock_in_at") and not session.get("clock_out_at"):
+            now_s = now_ist().strftime("%Y-%m-%d %H:%M:%S")
+            elapsed = clock_elapsed(session["clock_in_at"], now_s)
+            proj_name = None
+            task_name = None
+            try:
+                cursor.execute(
+                    "SELECT project_name FROM project WHERE project_id=%s",
+                    (session.get("project_id"),),
+                )
+                proj_name = (cursor.fetchone() or {}).get("project_name")
+                cursor.execute(
+                    "SELECT task_name FROM task WHERE task_id=%s",
+                    (session.get("task_id"),),
+                )
+                task_name = (cursor.fetchone() or {}).get("task_name")
+            except Exception:
+                pass
+            open_session = {
+                "project_id": session.get("project_id"),
+                "project_name": proj_name,
+                "task_id": session.get("task_id"),
+                "task_name": task_name,
+                "worked_hours": elapsed["worked_hours"],
+                "worked_minutes": elapsed["worked_minutes"],
+                "duration_label": elapsed["label"],
+                "clock_in_at": serialize_session(session).get("clock_in_at"),
+                "clock_out_at": None,
+                "is_open": True,
+            }
+            used_minutes += elapsed["worked_minutes"]
+            rows.append(open_session)
+
+        remaining_minutes = max(0, DAY_TARGET_MINUTES - used_minutes)
+        used = _duration_payload(used_minutes)
+        remaining = _duration_payload(remaining_minutes)
+        return api_response(
+            200,
+            "Today utilization",
+            {
+                "date": today,
+                "target_hours": DAY_TARGET_HOURS,
+                "target_minutes": DAY_TARGET_MINUTES,
+                "used_hours": used["worked_hours"],
+                "used_minutes": used["worked_minutes"],
+                "used_label": used["duration_label"],
+                "remaining_hours": remaining["worked_hours"],
+                "remaining_minutes": remaining["worked_minutes"],
+                "remaining_label": remaining["duration_label"],
+                "rows": rows,
+                "open_session": open_session,
+                "session": serialize_session(session, cursor) if session else None,
+            },
+        )
+    except Exception as exc:
+        return api_response(500, f"Failed to load utilization: {exc}")
     finally:
         cursor.close()
         conn.close()
