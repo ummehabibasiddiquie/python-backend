@@ -58,6 +58,14 @@ def clock_status():
     try:
         ensure_clock_session_table(cursor)
         today = now_ist().strftime("%Y-%m-%d")
+
+        def _fmt_stamp(stamp):
+            if not stamp:
+                return None
+            if hasattr(stamp, "strftime"):
+                return stamp.strftime("%Y-%m-%d %H:%M:%S")
+            return str(stamp)[:19]
+
         cursor.execute(
             """
             SELECT date_time, updated_date
@@ -71,13 +79,31 @@ def clock_status():
         )
         file_at = []
         for row in cursor.fetchall() or []:
-            stamp = row.get("updated_date") or row.get("date_time")
+            stamp = _fmt_stamp(row.get("updated_date") or row.get("date_time"))
             if stamp:
-                file_at.append(stamp.strftime("%Y-%m-%d %H:%M:%S") if hasattr(stamp, "strftime") else str(stamp)[:19])
+                file_at.append(stamp)
+
+        # All today's tracker submits (with or without file) — used for hourly production reminders.
+        cursor.execute(
+            """
+            SELECT date_time, updated_date
+            FROM task_work_tracker
+            WHERE user_id=%s AND is_active=1
+              AND DATE(COALESCE(updated_date, date_time)) = %s
+            """,
+            (user_id, today),
+        )
+        production_at = []
+        for row in cursor.fetchall() or []:
+            stamp = _fmt_stamp(row.get("updated_date") or row.get("date_time"))
+            if stamp:
+                production_at.append(stamp)
+
         conn.commit()
         return api_response(200, "Clock session", {
             "session": serialize_session(session_row(cursor, user_id), cursor),
             "file_at": file_at,
+            "production_at": production_at,
         })
     except Exception as exc:
         return api_response(500, f"Failed to load clock session: {exc}")
