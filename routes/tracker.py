@@ -10,11 +10,12 @@ from utils.time_ist import now_ist, today_str as ist_today_str
 from utils.roster_helpers import reject_if_operations, reject_if_read_only, team_leader_scope_sql, team_leader_scope_params
 from utils.qc_access import is_org_wide_qc_scope, is_qc_scope, is_qa_role, user_has_qc_permission
 from utils.tracker_clock import (
+    clock_elapsed,
     ensure_clock_session_table,
     ensure_tracker_clock_columns,
-    is_clock_exempt_project,
-    nearest_worked_hours,
+    is_nofile_clock_project,
     reject_if_clock_locked,
+    serialize_session,
     session_row,
 )
 from utils.time_ist import now_ist
@@ -528,35 +529,61 @@ def add_tracker():
         clock_in_at = None
         clock_out_at = None
         worked_hours = None
-        clock_exempt = is_clock_exempt_project(project_id=project_id, cursor=cursor)
-        clock_session = None if clock_exempt else session_row(cursor, user_id)
-        if clock_session:
-            if int(clock_session.get("project_id") or 0) != project_id or int(clock_session.get("task_id") or 0) != task_id:
-                return api_response(400, "This tracker must match the project and task you clocked in on")
+        nofile_ok = is_nofile_clock_project(project_id=project_id, cursor=cursor)
+        has_tracker_file = bool(tracker_file)
+        clock_session = session_row(cursor, user_id)
+        if not clock_session or not clock_session.get("clock_in_at"):
+            if new_file_saved:
+                safe_delete_cloudinary_tracker(new_file_saved)
+            return api_response(400, "Clock in before adding a tracker for this project and task")
+        if int(clock_session.get("project_id") or 0) != project_id or int(clock_session.get("task_id") or 0) != task_id:
+            if new_file_saved:
+                safe_delete_cloudinary_tracker(new_file_saved)
+            return api_response(400, "This tracker must match the project and task you clocked in on")
+
+        # Normal projects: no-file submit while clocked in keeps the session open (hourly).
+        # File submit (any project) or Training/Sample submit ends the session.
+        end_session = has_tracker_file or nofile_ok
+        if not end_session and clock_session.get("clock_out_at"):
+            # Already clocked out on a normal project without a file — require a file to finish.
+            if new_file_saved:
+                safe_delete_cloudinary_tracker(new_file_saved)
+            return api_response(400, "Upload a production file to finish and save this clocked-out session")
+
+        worked_minutes = None
+        if end_session:
             clock_in_at = clock_session.get("clock_in_at")
             clock_out_at = clock_session.get("clock_out_at")
             worked_hours = clock_session.get("worked_hours")
+            worked_minutes = clock_session.get("worked_minutes")
             if not clock_out_at:
                 out_s = now_ist().strftime("%Y-%m-%d %H:%M:%S")
-                worked_hours = nearest_worked_hours(clock_in_at, out_s)
+                elapsed = clock_elapsed(clock_in_at, out_s)
+                worked_hours = elapsed["worked_hours"]
+                worked_minutes = elapsed["worked_minutes"]
                 clock_out_at = out_s
+            elif worked_minutes is None and worked_hours is not None:
+                try:
+                    worked_minutes = int(round(float(worked_hours) * 60))
+                except (TypeError, ValueError):
+                    worked_minutes = None
 
         cursor.execute(
             """
             INSERT INTO task_work_tracker
             (project_id, task_id, user_id, production, actual_target, tenure_target, billable_hours, actual_billable_hours,
              tracker_file, tracker_note, shift, is_active, date_time, updated_date,
-             clock_in_at, clock_out_at, worked_hours)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+             clock_in_at, clock_out_at, worked_hours, worked_minutes)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
             """,
             (
                 project_id, task_id, user_id, production, actual_target, tenure_target,
                 billable_hours, actual_billable_hours, tracker_file, tracker_note, shift, 1, now_str, now_str,
-                clock_in_at, clock_out_at, worked_hours,
+                clock_in_at, clock_out_at, worked_hours, worked_minutes,
             ),
         )
         tracker_id = cursor.lastrowid
-        if clock_session:
+        if end_session:
             cursor.execute("DELETE FROM tracker_clock_session WHERE user_id=%s", (user_id,))
         work_dt = _parse_tracker_date_source(now_str)
         sync_auto_qc_score_for_day(cursor, user_id, work_dt or now_str)
@@ -567,7 +594,15 @@ def add_tracker():
         api_call_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         log_api_call("add_tracker", user_id, device_id, device_type, api_call_time)
 
-        return api_response(201, "Tracker added successfully", {"tracker_id": tracker_id})
+        return api_response(
+            201,
+            "Tracker added successfully",
+            {
+                "tracker_id": tracker_id,
+                "session_ended": bool(end_session),
+                "session": None if end_session else serialize_session(session_row(cursor, user_id), cursor),
+            },
+        )
 
     except Exception as e:
         conn.rollback()
