@@ -18,6 +18,29 @@ _TEST_MAIL_BANNER_TEXT = (
 )
 
 
+def is_local_env() -> bool:
+    """True when this backend is pointed at a local MySQL host."""
+    host = (os.getenv("DB_HOST") or "").strip().lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+def sop_email_allowed() -> bool:
+    """
+    Task SOP draft/approval notify emails.
+    Blocked on local by default so checkers are not emailed from a laptop.
+    Set DISABLE_SOP_EMAIL=1 to force off anywhere, or FORCE_SOP_EMAIL=1 to allow on local.
+    """
+    flag = (os.getenv("DISABLE_SOP_EMAIL") or "").strip().lower()
+    if flag in ("1", "true", "yes", "on"):
+        return False
+    force = (os.getenv("FORCE_SOP_EMAIL") or "").strip().lower()
+    if force in ("1", "true", "yes", "on"):
+        return True
+    if is_local_env():
+        return False
+    return True
+
+
 def is_test_mail_env() -> bool:
     flag = (os.getenv("MAIL_TEST_BANNER") or "").strip().lower()
     if flag in ("1", "true", "yes", "on"):

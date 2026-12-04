@@ -24,7 +24,7 @@ from config import (
 )
 from utils.cloudinary_utils import FOLDER_TASK_SOP, upload_to_cloudinary
 from utils.docx_to_html import convert_docx_to_html
-from utils.email_utils import send_email
+from utils.email_utils import send_email, sop_email_allowed
 from utils.response import api_response
 from utils.roster_helpers import get_role_context, now_str
 from utils.time_ist import IST, now_ist, today_str
@@ -135,6 +135,9 @@ def _checker_emails(cursor, exclude_user_id=None) -> list[str]:
 
 
 def _notify_draft_ready(cursor, task_id: int, uploaded_by: int, kind: str) -> dict:
+    if not sop_email_allowed():
+        print("[task_sop] draft notify skipped (local / DISABLE_SOP_EMAIL)", flush=True)
+        return {"email_sent": False, "email_count": 0, "skipped": True}
     cursor.execute(
         """
         SELECT t.task_name, p.project_name, u.user_name
@@ -191,6 +194,9 @@ def _user_email(cursor, user_id) -> str:
 
 
 def _notify_approved(cursor, task_id: int, approved_by: int, maker_id) -> dict:
+    if not sop_email_allowed():
+        print("[task_sop] approval notify skipped (local / DISABLE_SOP_EMAIL)", flush=True)
+        return {"email_sent": False, "email_count": 0, "skipped": True}
     cursor.execute(
         """
         SELECT t.task_name, p.project_name, a.user_name AS approver_name
