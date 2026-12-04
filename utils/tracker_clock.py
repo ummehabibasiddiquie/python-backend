@@ -195,6 +195,15 @@ def reject_if_clock_locked(cursor, user_id) -> tuple | None:
     row = session_row(cursor, int(user_id))
     if row and row.get("clock_in_at") and not row.get("clock_out_at"):
         return api_response(403, "Clock out of your current tracker session before doing anything else on Tracker")
+    try:
+        from utils.rework_clock import is_rework_clocked_in
+        if is_rework_clocked_in(cursor, int(user_id)):
+            return api_response(
+                403,
+                "Clock out of your rework/correction session before doing anything else on Tracker",
+            )
+    except Exception:
+        pass
     return None
 
 

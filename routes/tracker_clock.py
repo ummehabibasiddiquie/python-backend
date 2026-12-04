@@ -15,6 +15,13 @@ from utils.tracker_clock import (
     serialize_session,
     session_row,
 )
+from utils.rework_clock import (
+    ensure_rework_clock_session_table,
+    ensure_rework_history_clock_columns,
+    reject_if_rework_clock_blocks_production,
+    rework_session_row,
+    serialize_rework_session,
+)
 from utils.time_ist import now_ist, today_str as ist_today_str
 
 tracker_clock_bp = Blueprint("tracker_clock", __name__)
@@ -138,6 +145,9 @@ def clock_in():
         if ops_err:
             return ops_err
         ensure_clock_session_table(cursor)
+        rework_block = reject_if_rework_clock_blocks_production(cursor, user_id)
+        if rework_block:
+            return rework_block
         existing = session_row(cursor, user_id)
         if existing and existing.get("clock_in_at") and not existing.get("clock_out_at"):
             return api_response(400, "You are already clocked in", {"session": serialize_session(existing, cursor)})
@@ -229,6 +239,8 @@ def clock_utilization():
     try:
         ensure_clock_session_table(cursor)
         ensure_tracker_clock_columns(cursor)
+        ensure_rework_clock_session_table(cursor)
+        ensure_rework_history_clock_columns(cursor)
         today = ist_today_str()
         cursor.execute(
             """
@@ -273,6 +285,111 @@ def clock_utilization():
             dur = _duration_payload(mins)
             rows.append(
                 {
+                    "kind": "production",
+                    "label": "Production",
+                    "project_id": row.get("project_id"),
+                    "project_name": row.get("project_name"),
+                    "task_id": row.get("task_id"),
+                    "task_name": row.get("task_name"),
+                    "worked_hours": dur["worked_hours"],
+                    "worked_minutes": dur["worked_minutes"],
+                    "duration_label": dur["duration_label"],
+                    "clock_in_at": fmt(row.get("clock_in_at")),
+                    "clock_out_at": fmt(row.get("clock_out_at")),
+                    "is_open": False,
+                }
+            )
+
+        # Completed rework/correction clock time for today (not billable — Today’s hours only).
+        cursor.execute(
+            """
+            SELECT
+                'rework' AS kind,
+                qr.project_id,
+                p.project_name,
+                qr.task_id,
+                t.task_name,
+                rh.worked_minutes,
+                rh.worked_hours,
+                rh.clock_in_at,
+                rh.clock_out_at
+            FROM qc_rework_history rh
+            JOIN qc_records qr ON qr.id = rh.qc_record_id
+            LEFT JOIN task_work_tracker twt ON twt.tracker_id = qr.tracker_id
+            LEFT JOIN project p ON p.project_id = qr.project_id
+            LEFT JOIN task t ON t.task_id = qr.task_id
+            WHERE (qr.agent_id = %s OR twt.user_id = %s)
+              AND rh.worked_minutes IS NOT NULL
+              AND DATE(COALESCE(rh.clock_out_at, rh.updated_at, rh.created_at)) = %s
+            """,
+            (user_id, user_id, today),
+        )
+        for row in cursor.fetchall() or []:
+            mins = int(row.get("worked_minutes") or 0)
+            if mins <= 0 and row.get("worked_hours") is not None:
+                try:
+                    mins = int(round(float(row["worked_hours"]) * 60))
+                except (TypeError, ValueError):
+                    mins = 0
+            if mins <= 0:
+                continue
+            used_minutes += mins
+            dur = _duration_payload(mins)
+            rows.append(
+                {
+                    "kind": "rework",
+                    "label": "Rework",
+                    "project_id": row.get("project_id"),
+                    "project_name": row.get("project_name"),
+                    "task_id": row.get("task_id"),
+                    "task_name": row.get("task_name"),
+                    "worked_hours": dur["worked_hours"],
+                    "worked_minutes": dur["worked_minutes"],
+                    "duration_label": dur["duration_label"],
+                    "clock_in_at": fmt(row.get("clock_in_at")),
+                    "clock_out_at": fmt(row.get("clock_out_at")),
+                    "is_open": False,
+                }
+            )
+
+        cursor.execute(
+            """
+            SELECT
+                'correction' AS kind,
+                qr.project_id,
+                p.project_name,
+                qr.task_id,
+                t.task_name,
+                ch.worked_minutes,
+                ch.worked_hours,
+                ch.clock_in_at,
+                ch.clock_out_at
+            FROM qc_correction_history ch
+            JOIN qc_records qr ON qr.id = ch.qc_record_id
+            LEFT JOIN task_work_tracker twt ON twt.tracker_id = qr.tracker_id
+            LEFT JOIN project p ON p.project_id = qr.project_id
+            LEFT JOIN task t ON t.task_id = qr.task_id
+            WHERE (qr.agent_id = %s OR twt.user_id = %s)
+              AND ch.worked_minutes IS NOT NULL
+              AND DATE(COALESCE(ch.clock_out_at, ch.updated_at, ch.created_at)) = %s
+            """,
+            (user_id, user_id, today),
+        )
+        for row in cursor.fetchall() or []:
+            mins = int(row.get("worked_minutes") or 0)
+            if mins <= 0 and row.get("worked_hours") is not None:
+                try:
+                    mins = int(round(float(row["worked_hours"]) * 60))
+                except (TypeError, ValueError):
+                    mins = 0
+            if mins <= 0:
+                continue
+            used_minutes += mins
+            dur = _duration_payload(mins)
+            rows.append(
+                {
+                    "kind": "correction",
+                    "label": "Correction",
                     "project_id": row.get("project_id"),
                     "project_name": row.get("project_name"),
                     "task_id": row.get("task_id"),
@@ -307,6 +424,8 @@ def clock_utilization():
             except Exception:
                 pass
             open_session = {
+                "kind": "production",
+                "label": "Production",
                 "project_id": session.get("project_id"),
                 "project_name": proj_name,
                 "task_id": session.get("task_id"),
@@ -320,6 +439,31 @@ def clock_utilization():
             }
             used_minutes += elapsed["worked_minutes"]
             rows.append(open_session)
+
+        rework_open = None
+        rework_sess = rework_session_row(cursor, user_id)
+        if rework_sess and rework_sess.get("clock_in_at") and not rework_sess.get("clock_out_at"):
+            now_s = now_ist().strftime("%Y-%m-%d %H:%M:%S")
+            elapsed = clock_elapsed(rework_sess["clock_in_at"], now_s)
+            serialized = serialize_rework_session(rework_sess, cursor) or {}
+            rework_open = {
+                "kind": serialized.get("work_type") or "rework",
+                "label": serialized.get("label") or "Rework",
+                "project_id": serialized.get("project_id"),
+                "project_name": serialized.get("project_name"),
+                "task_id": serialized.get("task_id"),
+                "task_name": serialized.get("task_name"),
+                "worked_hours": elapsed["worked_hours"],
+                "worked_minutes": elapsed["worked_minutes"],
+                "duration_label": elapsed["label"],
+                "clock_in_at": serialized.get("clock_in_at"),
+                "clock_out_at": None,
+                "is_open": True,
+            }
+            used_minutes += elapsed["worked_minutes"]
+            rows.append(rework_open)
+            if open_session is None:
+                open_session = rework_open
 
         remaining_minutes = max(0, DAY_TARGET_MINUTES - used_minutes)
         used = _duration_payload(used_minutes)
@@ -340,6 +484,7 @@ def clock_utilization():
                 "rows": rows,
                 "open_session": open_session,
                 "session": serialize_session(session, cursor) if session else None,
+                "rework_session": serialize_rework_session(rework_sess, cursor) if rework_sess else None,
             },
         )
     except Exception as exc:

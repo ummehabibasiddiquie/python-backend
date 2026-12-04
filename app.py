@@ -26,6 +26,7 @@ from routes.kra import kra_bp
 from routes.sop import sop_bp
 from routes.task_sop import task_sop_bp
 from routes.tracker_clock import tracker_clock_bp
+from routes.rework_clock import rework_clock_bp
 import routes.roster_workflow  # Import workflow routes BEFORE registering blueprint
 
 from scheduler import start_scheduler
@@ -71,6 +72,7 @@ app.register_blueprint(kra_bp, url_prefix="/kra")
 app.register_blueprint(sop_bp, url_prefix="/sop")
 app.register_blueprint(task_sop_bp, url_prefix="/task_sop")
 app.register_blueprint(tracker_clock_bp, url_prefix="/tracker/clock")
+app.register_blueprint(rework_clock_bp, url_prefix="/rework/clock")
 
 # print("\n==== REGISTERED ROUTES ====")
 # for r in app.url_map.iter_rules():
