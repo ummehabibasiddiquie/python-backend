@@ -1,21 +1,34 @@
 # routes/sop.py
-# Organization SOP library: topics, each holding a link or an uploaded document.
+# Organization SOP library: one Word document per SOP, shown as HTML.
 
 from __future__ import annotations
 
 import os
 import re
 import uuid
+from io import BytesIO
 
 from flask import Blueprint, request
 
 from config import get_db_connection
 from utils.cloudinary_utils import FOLDER_SOP, upload_to_cloudinary
+from utils.docx_to_html import convert_docx_to_html
+from utils.pdf_to_docx import pdf_bytes_to_docx
 from utils.response import api_response
 from utils.roster_helpers import get_role_context, now_str
 
 sop_bp = Blueprint("sop", __name__)
-MAX_FILE_BYTES = 25 * 1024 * 1024
+MAX_SOP_FILE_MB = 25
+MAX_FILE_BYTES = MAX_SOP_FILE_MB * 1024 * 1024
+MAX_SOP_HTML_BYTES = 12 * 1024 * 1024
+SOP_FILE_TOO_LARGE_MSG = (
+    f"SOP Word file is too large. Maximum allowed size is {MAX_SOP_FILE_MB} MB. "
+    "Compress or remove large screenshots and try again."
+)
+SOP_HTML_TOO_LARGE_MSG = (
+    f"This SOP has too much content after conversion (over {MAX_SOP_HTML_BYTES // (1024 * 1024)} MB HTML). "
+    "Reduce image size or count in the Word file and try again."
+)
 BLOCKED_EXTENSIONS = {
     ".exe", ".bat", ".cmd", ".com", ".msi", ".js", ".html", ".htm",
     ".php", ".sh", ".ps1", ".vbs",
@@ -43,6 +56,26 @@ def _can_manage(role_name: str, role_id) -> bool:
     return name in ("admin", "super admin", "project manager", "operations")
 
 
+def save_org_sop_image(data: bytes, content_type: str | None) -> str:
+    """Upload a screenshot from an organization SOP Word file and return its URL."""
+    ct = (content_type or "").lower()
+    ext = "png"
+    if "jpeg" in ct or "jpg" in ct:
+        ext = "jpg"
+    elif "gif" in ct:
+        ext = "gif"
+    elif "webp" in ct:
+        ext = "webp"
+    stem = f"img_{uuid.uuid4().hex[:16]}"
+    url, _public_id = upload_to_cloudinary(
+        BytesIO(data),
+        f"{FOLDER_SOP}/images",
+        display_name=stem,
+        resource_type="image",
+    )
+    return url
+
+
 def _ensure_tables(cursor) -> None:
     cursor.execute(
         """
@@ -50,6 +83,9 @@ def _ensure_tables(cursor) -> None:
             sop_topic_id INT AUTO_INCREMENT PRIMARY KEY,
             title VARCHAR(200) NOT NULL,
             description TEXT NULL,
+            file_url VARCHAR(1000) NULL,
+            file_name VARCHAR(255) NULL,
+            html_body MEDIUMTEXT NULL,
             sort_order INT NOT NULL DEFAULT 0,
             created_by INT NULL,
             is_delete TINYINT NOT NULL DEFAULT 1,
@@ -58,6 +94,24 @@ def _ensure_tables(cursor) -> None:
         )
         """
     )
+    cursor.execute("SHOW COLUMNS FROM sop_topic")
+    have = set()
+    for row in cursor.fetchall():
+        field = row.get("Field") if isinstance(row, dict) else row[0]
+        if field:
+            have.add(str(field).lower())
+    for name, ddl in (
+        ("file_url", "VARCHAR(1000) NULL"),
+        ("file_name", "VARCHAR(255) NULL"),
+        ("html_body", "MEDIUMTEXT NULL"),
+    ):
+        if name.lower() in have:
+            continue
+        try:
+            cursor.execute(f"ALTER TABLE sop_topic ADD COLUMN {name} {ddl}")
+        except Exception as alter_err:
+            if "duplicate" not in str(alter_err).lower():
+                raise
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS sop_item (
@@ -82,29 +136,36 @@ def _ensure_tables(cursor) -> None:
 def _load_library(cursor) -> list:
     cursor.execute(
         """
-        SELECT sop_topic_id, title, description, sort_order, created_by, created_at, updated_at
+        SELECT sop_topic_id, title, description, file_url, file_name, html_body,
+               sort_order, created_by, created_at, updated_at
         FROM sop_topic
         WHERE is_delete=1
         ORDER BY sort_order ASC, sop_topic_id ASC
         """
     )
-    topics = cursor.fetchall() or []
-    cursor.execute(
-        """
-        SELECT sop_item_id, sop_topic_id, title, item_type, link_url, file_url,
-               file_name, sort_order, created_by, created_at, updated_at
-        FROM sop_item
-        WHERE is_delete=1
-        ORDER BY sort_order ASC, sop_item_id ASC
-        """
-    )
-    items = cursor.fetchall() or []
-    by_topic = {}
-    for item in items:
-        by_topic.setdefault(item["sop_topic_id"], []).append(item)
-    for topic in topics:
-        topic["items"] = by_topic.get(topic["sop_topic_id"], [])
-    return topics
+    return cursor.fetchall() or []
+
+
+def _read_docx(upload):
+    """Validate a Word or PDF upload. PDFs are converted and the Word file is what gets saved."""
+    if not upload or not upload.filename:
+        return None, None, api_response(400, "Upload a Word document (.docx) or a PDF")
+    ext = os.path.splitext(upload.filename)[1].lower()
+    if ext not in (".docx", ".pdf"):
+        return None, None, api_response(400, "Upload a Word document (.docx) or a PDF")
+    raw = upload.read()
+    if not raw:
+        return None, None, api_response(400, "The file is empty")
+    if len(raw) > MAX_FILE_BYTES:
+        return None, None, api_response(413, SOP_FILE_TOO_LARGE_MSG)
+    stem = os.path.splitext(os.path.basename(upload.filename))[0][:240] or "sop"
+    if ext == ".pdf":
+        try:
+            raw = pdf_bytes_to_docx(raw, title=stem.replace("_", " ").strip() or None)
+        except Exception as conv_err:
+            return None, None, api_response(400, f"Could not convert this PDF to Word: {conv_err}")
+    stored_name = f"{stem}.docx"[:255]
+    return raw, stored_name, None
 
 
 @sop_bp.route("/list", methods=["POST"])
@@ -136,18 +197,49 @@ def list_sops():
 
 @sop_bp.route("/topic/save", methods=["POST"])
 def save_topic():
-    data = request.get_json(silent=True) or {}
+    if request.content_type and "multipart/form-data" in request.content_type:
+        data = request.form
+        upload = request.files.get("file")
+    else:
+        data = request.get_json(silent=True) or {}
+        upload = None
+
     user_id, err = _require_user(data)
     if err:
         return err
 
     title = str(data.get("title") or "").strip()
     if not title:
-        return api_response(400, "Topic title is required")
+        return api_response(400, "SOP title is required")
     if len(title) > 200:
-        return api_response(400, "Topic title is too long")
-    description = str(data.get("description") or "").strip() or None
-    topic_id = data.get("sop_topic_id")
+        return api_response(400, "SOP title is too long")
+    topic_id = data.get("sop_topic_id") or None
+    if topic_id in ("", "undefined", "null"):
+        topic_id = None
+
+    file_url = None
+    file_name = None
+    html_body = None
+    if upload and upload.filename:
+        raw, file_name, file_err = _read_docx(upload)
+        if file_err:
+            return file_err
+        try:
+            html_body = convert_docx_to_html(raw, save_image=save_org_sop_image)
+        except Exception as conv_err:
+            return api_response(400, f"Could not convert this Word document to HTML: {conv_err}")
+        if len((html_body or "").encode("utf-8")) > MAX_SOP_HTML_BYTES:
+            return api_response(413, SOP_HTML_TOO_LARGE_MSG)
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(file_name)[0]).strip("_")[:60] or "sop"
+        display_name = f"{stem}_{uuid.uuid4().hex[:8]}.docx"
+        file_url, _public_id = upload_to_cloudinary(
+            BytesIO(raw),
+            FOLDER_SOP,
+            display_name=display_name,
+            resource_type="raw",
+        )
+    elif not topic_id:
+        return api_response(400, "Upload a Word document (.docx) or a PDF")
 
     conn = get_db_connection()
     cursor = conn.cursor(dictionary=True)
@@ -161,30 +253,47 @@ def save_topic():
         now = now_str()
         if topic_id:
             cursor.execute(
-                """
-                UPDATE sop_topic
-                SET title=%s, description=%s, updated_at=%s
-                WHERE sop_topic_id=%s AND is_delete=1
-                """,
-                (title, description, now, int(topic_id)),
+                "SELECT sop_topic_id FROM sop_topic WHERE sop_topic_id=%s AND is_delete=1",
+                (int(topic_id),),
             )
-            if cursor.rowcount == 0:
-                return api_response(404, "Topic not found")
+            if not cursor.fetchone():
+                return api_response(404, "SOP not found")
+            if html_body is not None:
+                cursor.execute(
+                    """
+                    UPDATE sop_topic
+                    SET title=%s, file_url=%s, file_name=%s, html_body=%s, updated_at=%s
+                    WHERE sop_topic_id=%s AND is_delete=1
+                    """,
+                    (title, file_url, file_name, html_body, now, int(topic_id)),
+                )
+            else:
+                cursor.execute(
+                    """
+                    UPDATE sop_topic
+                    SET title=%s, updated_at=%s
+                    WHERE sop_topic_id=%s AND is_delete=1
+                    """,
+                    (title, now, int(topic_id)),
+                )
         else:
             cursor.execute("SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM sop_topic")
             next_order = (cursor.fetchone() or {}).get("next_order") or 1
             cursor.execute(
                 """
-                INSERT INTO sop_topic (title, description, sort_order, created_by, is_delete, created_at, updated_at)
-                VALUES (%s, %s, %s, %s, 1, %s, %s)
+                INSERT INTO sop_topic (
+                    title, file_url, file_name, html_body, sort_order, created_by,
+                    is_delete, created_at, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, 1, %s, %s)
                 """,
-                (title, description, next_order, user_id, now, now),
+                (title, file_url, file_name, html_body, next_order, user_id, now, now),
             )
         conn.commit()
-        return api_response(200, "Topic saved", {"topics": _load_library(cursor)})
+        return api_response(200, "SOP saved", {"topics": _load_library(cursor)})
     except Exception as exc:
         conn.rollback()
-        return api_response(500, f"Failed to save topic: {exc}")
+        return api_response(500, f"Failed to save SOP: {exc}")
     finally:
         cursor.close()
         conn.close()
