@@ -8,12 +8,12 @@ import re
 import uuid
 from io import BytesIO
 
+import requests
 from flask import Blueprint, request
 
 from config import get_db_connection
 from utils.cloudinary_utils import FOLDER_SOP, upload_to_cloudinary
 from utils.docx_to_html import convert_docx_to_html
-from utils.pdf_to_docx import pdf_bytes_to_docx
 from utils.response import api_response
 from utils.roster_helpers import get_role_context, now_str
 
@@ -146,6 +146,104 @@ def _load_library(cursor) -> list:
     return cursor.fetchall() or []
 
 
+def _guess_doc_ext(file_name: str | None, file_url: str | None) -> str:
+    ext = os.path.splitext(file_name or "")[1].lower()
+    if ext in (".pdf", ".docx"):
+        return ext
+    url = (file_url or "").split("?", 1)[0].lower()
+    if url.endswith(".pdf"):
+        return ".pdf"
+    if url.endswith(".docx"):
+        return ".docx"
+    return ""
+
+
+def _migrate_legacy_item_files(cursor, conn) -> int:
+    """
+    Old ORG SOPs stored PDFs/Word under sop_item. New UI needs html_body on sop_topic.
+    For each topic still missing HTML, take the first PDF/Word item, convert, and save.
+    """
+    cursor.execute(
+        """
+        SELECT sop_topic_id, title
+        FROM sop_topic
+        WHERE is_delete=1
+          AND (html_body IS NULL OR TRIM(html_body) = '')
+        ORDER BY sort_order ASC, sop_topic_id ASC
+        """
+    )
+    topics = cursor.fetchall() or []
+    migrated = 0
+    for topic in topics:
+        topic_id = int(topic["sop_topic_id"])
+        cursor.execute(
+            """
+            SELECT file_url, file_name, title
+            FROM sop_item
+            WHERE sop_topic_id=%s
+              AND is_delete=1
+              AND item_type='file'
+              AND file_url IS NOT NULL
+              AND TRIM(file_url) <> ''
+            ORDER BY sort_order ASC, sop_item_id ASC
+            """,
+            (topic_id,),
+        )
+        chosen = None
+        chosen_ext = ""
+        for item in cursor.fetchall() or []:
+            ext = _guess_doc_ext(item.get("file_name"), item.get("file_url"))
+            if ext in (".pdf", ".docx"):
+                chosen = item
+                chosen_ext = ext
+                break
+        if not chosen:
+            continue
+        try:
+            resp = requests.get(chosen["file_url"], timeout=120)
+            resp.raise_for_status()
+            raw = resp.content
+            if not raw:
+                continue
+            if len(raw) > MAX_FILE_BYTES:
+                continue
+            title_hint = (
+                str(topic.get("title") or chosen.get("title") or "sop").strip() or "sop"
+            )
+            stem = re.sub(r"[^A-Za-z0-9_-]+", "_", title_hint).strip("_")[:60] or "sop"
+            if chosen_ext == ".pdf":
+                from utils.pdf_to_docx import pdf_bytes_to_docx
+
+                raw = pdf_bytes_to_docx(raw, title=title_hint)
+            html_body = convert_docx_to_html(raw, save_image=save_org_sop_image)
+            if len((html_body or "").encode("utf-8")) > MAX_SOP_HTML_BYTES:
+                continue
+            display_name = f"{stem}_{uuid.uuid4().hex[:8]}.docx"
+            file_url, _public_id = upload_to_cloudinary(
+                BytesIO(raw),
+                FOLDER_SOP,
+                display_name=display_name,
+                resource_type="raw",
+            )
+            cursor.execute(
+                """
+                UPDATE sop_topic
+                SET file_url=%s, file_name=%s, html_body=%s, updated_at=%s
+                WHERE sop_topic_id=%s AND is_delete=1
+                """,
+                (file_url, f"{stem}.docx"[:255], html_body, now_str(), topic_id),
+            )
+            conn.commit()
+            migrated += 1
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            continue
+    return migrated
+
+
 def _read_docx(upload):
     """Validate a Word or PDF upload. PDFs are converted and the Word file is what gets saved."""
     if not upload or not upload.filename:
@@ -160,6 +258,14 @@ def _read_docx(upload):
         return None, None, api_response(413, SOP_FILE_TOO_LARGE_MSG)
     stem = os.path.splitext(os.path.basename(upload.filename))[0][:240] or "sop"
     if ext == ".pdf":
+        try:
+            from utils.pdf_to_docx import pdf_bytes_to_docx
+        except ImportError as import_err:
+            return None, None, api_response(
+                500,
+                f"PDF conversion is not installed on the server ({import_err}). "
+                "Install python-docx and pymupdf, or upload a .docx instead.",
+            )
         try:
             raw = pdf_bytes_to_docx(raw, title=stem.replace("_", " ").strip() or None)
         except Exception as conv_err:
@@ -183,6 +289,8 @@ def list_sops():
             return api_response(404, "User not found")
         _ensure_tables(cursor)
         conn.commit()
+        # Promote legacy PDF/Word files from sop_item onto topics that still need HTML.
+        _migrate_legacy_item_files(cursor, conn)
         topics = _load_library(cursor)
         return api_response(200, "SOP library loaded", {
             "topics": topics,
