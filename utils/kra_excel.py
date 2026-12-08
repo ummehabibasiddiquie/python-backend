@@ -740,7 +740,7 @@ def _write_score(ws, report, totals_rows):
          f"={rules_b('weight_reporting')}",
          f'=IF(I14<={rules_b("reporting_full_max")},{rules_b("reporting_full_score")},'
          f'IF(I14<={rules_b("reporting_partial_max")},{rules_b("reporting_partial_score")},0))',
-         "0-3 instances = 14%. 4-6 = 7%. More than 6 = 0%. From Nov 2026: 2 consecutive missed weeks = verbal (1), 3rd week = email (2), 4th week = letter (3)."),
+         "0-3 low-tracker days = 14%. 4-6 = 7%. More than 6 = 0%. Weekly-goal warnings (verbal/email/letter) are shown for info only and do not reduce this score."),
         (13, 5, "Timeliness - Adherence to break and login schedule", f"={rules_b('weight_timeliness')}",
          None,
          "Weight 10% always counts in total. Type earned in D13 (0–10) when ready — total earned then updates. Example: up to 3 non-compliances = 10%, 4–5 = 5%, more than 5 = 0%."),
@@ -805,14 +805,15 @@ def _write_score(ws, report, totals_rows):
     ws["I10"] = f"={low_tracker}"
     inputs = report.get("inputs") or {}
     warnings_on = warnings_apply_for_month(report.get("month_year") or "")
+    # Warning counts stay visible for managers — they do not feed into Reporting score (I14).
     ws["H11"] = "Verbal warning"
     ws["I11"] = int(inputs["verbal_warnings"]) if warnings_on and inputs.get("verbal_warnings") is not None else None
     ws["H12"] = "Email warning"
     ws["I12"] = int(inputs["email_warnings"]) if warnings_on and inputs.get("email_warnings") is not None else None
-    ws["H13"] = "Letter warning"
+    ws["H13"] = "Letter / issue warning"
     ws["I13"] = int(inputs["letter_warnings"]) if warnings_on and inputs.get("letter_warnings") is not None else None
-    ws["H14"] = "Total instances"
-    ws["I14"] = "=SUM(I10:I13)"
+    ws["H14"] = "Total instances (score)"
+    ws["I14"] = "=I10"
     for r in range(10, 15):
         ws.cell(r, 8).font = _font(10, r == 14)
         ws.cell(r, 8).border = thin
@@ -821,6 +822,21 @@ def _write_score(ws, report, totals_rows):
         ws.cell(r, 9).alignment = center
         ws.cell(r, 9).border = thin
         ws.cell(r, 9).fill = _fill(AMBER if r in (10, 14) else "FFF2CC")
+
+    ws["H16"] = "Weekly-goal warnings (info only — no KRA point deduction)"
+    ws["H16"].font = _font(9, True, MUTED)
+    ws.merge_cells("H16:I16")
+    ws["H17"] = (
+        "2 consecutive missed weeks = Verbal warning. "
+        "3rd consecutive missed week = Email warning. "
+        "4th+ consecutive missed week = Letter / issue warning. "
+        "These counts are for reference only and do not change Reporting Adherence points."
+    )
+    ws["H17"].font = _font(9, False, MUTED)
+    ws["H17"].alignment = wrap
+    ws.merge_cells("H17:I18")
+    ws.row_dimensions[17].height = 48
+    ws.row_dimensions[18].height = 20
 
     ws["B15"] = "Total earned"
     ws["C15"] = "=C5+C7+C9+C11+C13"
@@ -851,7 +867,7 @@ def _write_score(ws, report, totals_rows):
     _add_ratio_bands(ws, "D15", "$D$15", "$C$15")
     _add_ratio_bands(ws, "F15", "$F$15", "1")
 
-    for col, width in {"A": 8, "B": 64, "C": 12, "D": 14, "E": 78, "F": 14, "G": 3, "H": 26, "I": 18}.items():
+    for col, width in {"A": 8, "B": 64, "C": 12, "D": 14, "E": 78, "F": 14, "G": 3, "H": 32, "I": 18}.items():
         ws.column_dimensions[col].width = width
     ws.row_dimensions[1].height = 26
     ws.freeze_panes = "A5"

@@ -1,9 +1,9 @@
 """
 Monthly agent KRA.
 
-The sheet is calculated from billable hours, QC scores, roster, tracker counts,
-and weekly-goal consecutive misses (verbal / email / letter). Warning counts
-auto-fill and stay editable. Daily notes can be added when needed.
+The sheet is calculated from billable hours, QC scores, roster, and tracker counts.
+Weekly-goal warnings (verbal / email / letter) auto-fill for information only and
+do not reduce Reporting / Adherence points. Daily notes can be added when needed.
 Active from SEP2026. For the current month, days are shown only through today (IST).
 """
 
@@ -80,7 +80,7 @@ FORMULAS = {
     "schedule_score": "(Present days / last Total Working Days) × 10. That last total drops only roster leave: full roster leave removes 1, half day roster removes 0.5. Unrostered leave, full or half, is not removed.",
     "working_days": "Productivity and Quality total working days drop every leave: roster and unrostered, full day (remove 1) and half day (remove 0.5). The last Total Working Days drops roster leave only.",
     "present_days": "Present, Half Day, and WFH count as 1. Half Day Roster and Half Day Unrostered count as 0.5.",
-    "reporting": "Count Present, WFH, and Unrostered days with fewer than 7 trackers, and Half Day with fewer than 4 trackers. Half Day Roster and Half Day Unrostered with fewer than 4 trackers count as 0.5. From Nov 2026, add weekly-goal warnings: 2 consecutive missed weeks = verbal (1), 3rd week = email (2), 4th week = letter (3). 0–3 instances = 14%, 4–6 = 7%, more than 6 = 0%.",
+    "reporting": "Count Present, WFH, and Unrostered days with fewer than 7 trackers, and Half Day with fewer than 4 trackers. Half Day Roster and Half Day Unrostered with fewer than 4 trackers count as 0.5. Weekly-goal warnings (verbal / email / letter) are shown for information only and do not reduce Reporting points. 0–3 instances = 14%, 4–6 = 7%, more than 6 = 0%.",
     "timeliness": "Not filled by HRMS. Weight 10% always counts in total weightage. Earned stays blank until typed in the Excel KRA Score sheet (0–10).",
 }
 
@@ -300,8 +300,9 @@ def is_low_tracker_day(attendance: str, tracker_count) -> bool:
 
 
 def reporting_score(low_tracker_days: float, verbal: int = 0, email: int = 0, letter: int = 0) -> dict:
-    extra = int(verbal or 0) + int(email or 0) * 2 + int(letter or 0) * 3
-    instances = float(low_tracker_days or 0) + extra
+    # Warnings stay visible on the KRA sheet for info only — they must not reduce Reporting points.
+    _ = (verbal, email, letter)
+    instances = float(low_tracker_days or 0)
     if instances <= REPORTING_FULL_MAX:
         earned = REPORTING_FULL_SCORE
         band = f"0–{REPORTING_FULL_MAX} instances = {REPORTING_FULL_SCORE}%"
@@ -313,7 +314,7 @@ def reporting_score(low_tracker_days: float, verbal: int = 0, email: int = 0, le
         band = f"more than {REPORTING_PARTIAL_MAX} instances = 0%"
     return {
         "low_tracker_days": int(low_tracker_days or 0),
-        "warning_instances": extra,
+        "warning_instances": 0,
         "instances": instances,
         "earned": earned,
         "band": band,
