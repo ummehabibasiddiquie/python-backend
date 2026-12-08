@@ -449,7 +449,7 @@ def build_html(recipient: dict, rows: list[dict], start: date, end: date) -> str
         "</td></tr>"
     )
     intro = (
-        f'<p style="margin:0 0 14px;font-size:14px;color:#0F172A">Hello {recipient["user_name"]},</p>'
+        '<p style="margin:0 0 14px;font-size:14px;color:#0F172A">Hello,</p>'
     )
     summary = (
         '<table width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 16px"><tr>'
