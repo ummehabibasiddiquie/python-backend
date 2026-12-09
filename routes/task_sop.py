@@ -296,6 +296,8 @@ def _ensure_table(cursor) -> None:
             original_file_name VARCHAR(255) NULL,
             html_body MEDIUMTEXT NULL,
             change_note VARCHAR(500) NULL,
+            added_by INT NULL,
+            added_at DATETIME NULL,
             approved_by INT NULL,
             approved_at DATETIME NULL,
             archived_by INT NULL,
@@ -304,6 +306,16 @@ def _ensure_table(cursor) -> None:
         )
         """
     )
+    for tbl in ("task_sop", "task_sop_history"):
+        for col_sql in (
+            f"ALTER TABLE {tbl} ADD COLUMN added_by INT NULL",
+            f"ALTER TABLE {tbl} ADD COLUMN added_at DATETIME NULL",
+        ):
+            try:
+                cursor.execute(col_sql)
+            except Exception as alter_err:
+                if "duplicate" not in str(alter_err).lower():
+                    raise
     cursor.execute(
         """
         CREATE TABLE IF NOT EXISTS task_sop_ack (
@@ -517,8 +529,8 @@ def _archive_live_sop(cursor, row, archived_by, archived_at) -> None:
         """
         INSERT INTO task_sop_history
         (task_id, task_sop_id, version_no, title, original_file_url, original_file_name,
-         html_body, change_note, approved_by, approved_at, archived_by, archived_at)
-        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+         html_body, change_note, added_by, added_at, approved_by, approved_at, archived_by, archived_at)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
         """,
         (
             int(row["task_id"]),
@@ -529,6 +541,8 @@ def _archive_live_sop(cursor, row, archived_by, archived_at) -> None:
             row.get("original_file_name"),
             row.get("html_body"),
             row.get("change_note"),
+            row.get("added_by") or row.get("created_by"),
+            row.get("added_at") or row.get("created_at"),
             row.get("approved_by"),
             row.get("approved_at"),
             archived_by,
@@ -748,9 +762,9 @@ def save_task_sop():
         draft_file_url = existing.get("draft_file_url") if existing else None
         draft_file_name = existing.get("draft_file_name") if existing else None
         draft_html = existing.get("draft_html_body") if existing else None
-        draft_note = change_note or ((existing or {}).get("draft_change_note") or None)
+        draft_note = change_note or ""
         if not draft_note:
-            draft_note = "Initial SOP"
+            return api_response(400, "Please enter what changed in this SOP version")
 
         meta = _task_upload_context(cursor, int(task_id), int(user_id))
         hrms_name = build_task_sop_filename(
@@ -874,6 +888,7 @@ def approve_task_sop():
             )
 
         maker_id = existing.get("draft_updated_by") or existing.get("created_by")
+        maker_at = existing.get("draft_updated_at") or existing.get("created_at")
         now = now_str()
         _archive_live_sop(cursor, existing, user_id, now)
         title = os.path.splitext(existing.get("draft_file_name") or existing.get("title") or "Task SOP")[0][:250]
@@ -884,6 +899,8 @@ def approve_task_sop():
                 html_body=%s,
                 original_file_url=%s,
                 original_file_name=%s,
+                added_by=%s,
+                added_at=%s,
                 approved_by=%s,
                 approved_at=%s,
                 change_note=%s,
@@ -902,6 +919,8 @@ def approve_task_sop():
                 existing.get("draft_html_body"),
                 existing.get("draft_file_url"),
                 existing.get("draft_file_name"),
+                maker_id,
+                maker_at,
                 user_id,
                 now,
                 existing.get("draft_change_note") or "Initial SOP",
@@ -1120,6 +1139,235 @@ def pending_task_sops():
         conn.close()
 
 
+@task_sop_bp.route("/history", methods=["POST"])
+def task_sop_history():
+    data = request.get_json(silent=True) or {}
+    user_id, err = _require_user(data)
+    if err:
+        return err
+    task_id = data.get("task_id")
+    if not task_id:
+        return api_response(400, "task_id is required")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        ctx = get_role_context(cursor, user_id)
+        if not ctx.get("user_role_name"):
+            return api_response(404, "User not found")
+        if not _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")):
+            return api_response(403, "You do not have permission to view task SOP history")
+        _ensure_table(cursor)
+        conn.commit()
+
+        cursor.execute(
+            """
+            SELECT h.history_id, h.task_id, h.task_sop_id, h.version_no, h.title,
+                   h.original_file_url, h.original_file_name, h.change_note,
+                   h.added_by, h.added_at,
+                   h.approved_by, h.approved_at, h.archived_by, h.archived_at,
+                   (h.html_body IS NOT NULL AND TRIM(h.html_body) <> '') AS has_html,
+                   uadd.user_name AS added_by_name,
+                   ua.user_name AS approved_by_name,
+                   ur.user_name AS archived_by_name
+            FROM task_sop_history h
+            LEFT JOIN tfs_user uadd ON uadd.user_id = h.added_by
+            LEFT JOIN tfs_user ua ON ua.user_id = h.approved_by
+            LEFT JOIN tfs_user ur ON ur.user_id = h.archived_by
+            WHERE h.task_id=%s
+            ORDER BY h.version_no DESC, h.history_id DESC
+            """,
+            (int(task_id),),
+        )
+        rows = []
+        for r in cursor.fetchall() or []:
+            item = dict(r)
+            item["has_html"] = bool(item.get("has_html"))
+            for key in ("added_at", "approved_at", "archived_at"):
+                val = item.get(key)
+                if isinstance(val, datetime):
+                    item[key] = val.strftime("%Y-%m-%d %H:%M:%S")
+            rows.append(item)
+
+        max_v = max((int(r.get("version_no") or 0) for r in rows), default=0)
+        cursor.execute(
+            """
+            SELECT s.task_sop_id, s.task_id, s.title, s.original_file_url,
+                   s.original_file_name, s.change_note,
+                   COALESCE(s.added_by, s.created_by) AS added_by,
+                   COALESCE(s.added_at, s.created_at) AS added_at,
+                   s.approved_by, s.approved_at,
+                   (s.html_body IS NOT NULL AND TRIM(s.html_body) <> '') AS has_html,
+                   uadd.user_name AS added_by_name,
+                   ua.user_name AS approved_by_name
+            FROM task_sop s
+            LEFT JOIN tfs_user uadd ON uadd.user_id = COALESCE(s.added_by, s.created_by)
+            LEFT JOIN tfs_user ua ON ua.user_id = s.approved_by
+            WHERE s.task_id=%s AND s.is_delete=1 AND s.approved_at IS NOT NULL
+              AND (s.original_file_url IS NOT NULL OR (s.html_body IS NOT NULL AND TRIM(s.html_body) <> ''))
+            ORDER BY s.task_sop_id DESC
+            LIMIT 1
+            """,
+            (int(task_id),),
+        )
+        cur_row = cursor.fetchone()
+        current = None
+        if cur_row:
+            current = dict(cur_row)
+            current["version_no"] = max_v + 1
+            current["has_html"] = bool(current.get("has_html"))
+            for key in ("added_at", "approved_at"):
+                val = current.get(key)
+                if isinstance(val, datetime):
+                    current[key] = val.strftime("%Y-%m-%d %H:%M:%S")
+
+        return api_response(200, "Task SOP history", {"current": current, "history": rows})
+    except Exception as exc:
+        return api_response(500, f"Failed to load task SOP history: {exc}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@task_sop_bp.route("/history/get", methods=["POST"])
+def task_sop_history_get():
+    data = request.get_json(silent=True) or {}
+    user_id, err = _require_user(data)
+    if err:
+        return err
+    history_id = data.get("history_id")
+    if not history_id:
+        return api_response(400, "history_id is required")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        ctx = get_role_context(cursor, user_id)
+        if not ctx.get("user_role_name"):
+            return api_response(404, "User not found")
+        if not _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")):
+            return api_response(403, "You do not have permission to view task SOP history")
+        _ensure_table(cursor)
+        conn.commit()
+
+        cursor.execute(
+            """
+            SELECT h.history_id, h.task_id, h.version_no, h.title,
+                   h.original_file_url, h.original_file_name, h.html_body,
+                   h.change_note, h.approved_at, h.archived_at,
+                   ua.user_name AS approved_by_name
+            FROM task_sop_history h
+            LEFT JOIN tfs_user ua ON ua.user_id = h.approved_by
+            WHERE h.history_id=%s
+            LIMIT 1
+            """,
+            (int(history_id),),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return api_response(404, "SOP version not found")
+        item = dict(row)
+        for key in ("approved_at", "archived_at"):
+            val = item.get(key)
+            if isinstance(val, datetime):
+                item[key] = val.strftime("%Y-%m-%d %H:%M:%S")
+        return api_response(200, "Task SOP version", {"version": item})
+    except Exception as exc:
+        return api_response(500, f"Failed to load SOP version: {exc}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@task_sop_bp.route("/restore", methods=["POST"])
+def restore_task_sop_version():
+    data = request.get_json(silent=True) or {}
+    user_id, err = _require_user(data)
+    if err:
+        return err
+    history_id = data.get("history_id")
+    if not history_id:
+        return api_response(400, "history_id is required")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        ctx = get_role_context(cursor, user_id)
+        if not ctx.get("user_role_name"):
+            return api_response(404, "User not found")
+        if not _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")):
+            return api_response(403, "You do not have permission to restore task SOPs")
+        _ensure_table(cursor)
+
+        cursor.execute(
+            "SELECT * FROM task_sop_history WHERE history_id=%s LIMIT 1",
+            (int(history_id),),
+        )
+        ver = cursor.fetchone()
+        if not ver:
+            return api_response(404, "SOP version not found")
+
+        task_id = int(ver["task_id"])
+        existing = _fetch_sop_row(cursor, task_id)
+        now = now_str()
+        version_no = int(ver.get("version_no") or 1)
+        note = (data.get("change_note") or "").strip()
+        draft_note = (note or f"Restored from v{version_no}")[:500]
+        draft_html = ver.get("html_body")
+        draft_url = ver.get("original_file_url")
+        draft_name = ver.get("original_file_name")
+        title = (ver.get("title") or (existing or {}).get("title") or "Task SOP")[:250]
+
+        if existing:
+            cursor.execute(
+                """
+                UPDATE task_sop
+                SET draft_html_body=%s, draft_file_url=%s, draft_file_name=%s,
+                    draft_change_note=%s, draft_updated_by=%s, draft_updated_at=%s,
+                    updated_by=%s, updated_at=%s
+                WHERE task_sop_id=%s AND is_delete=1
+                """,
+                (
+                    draft_html, draft_url, draft_name, draft_note,
+                    user_id, now, user_id, now, existing["task_sop_id"],
+                ),
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO task_sop (
+                    task_id, title, original_file_url, original_file_name, html_body,
+                    draft_html_body, draft_file_url, draft_file_name, draft_change_note,
+                    draft_updated_by, draft_updated_at,
+                    created_by, updated_by, is_delete, created_at, updated_at
+                ) VALUES (%s,%s,NULL,NULL,NULL,%s,%s,%s,%s,%s,%s,%s,%s,1,%s,%s)
+                """,
+                (
+                    task_id, title, draft_html, draft_url, draft_name,
+                    draft_note, user_id, now, user_id, user_id, now, now,
+                ),
+            )
+        conn.commit()
+        sop = _load_for_task(cursor, task_id, user_id)
+        mail = _notify_draft_ready(cursor, task_id, user_id, "updated")
+        return api_response(
+            200,
+            f"v{version_no} restored as draft. Another checker must approve it to make it live.",
+            {
+                "sop": sop,
+                "can_manage": True,
+                "email_sent": mail.get("email_sent"),
+                "email_count": mail.get("email_count"),
+            },
+        )
+    except Exception as exc:
+        conn.rollback()
+        return api_response(500, f"Failed to restore SOP version: {exc}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
 @task_sop_bp.route("/delete", methods=["POST"])
 def delete_task_sop():
     data = request.get_json(silent=True) or {}
@@ -1138,6 +1386,9 @@ def delete_task_sop():
             return api_response(403, "You do not have permission to edit task SOPs")
         _ensure_table(cursor)
         now = now_str()
+        existing = _fetch_sop_row(cursor, int(task_id))
+        if existing:
+            _archive_live_sop(cursor, existing, user_id, now)
         cursor.execute(
             "UPDATE task_sop SET is_delete=0, updated_at=%s, updated_by=%s WHERE task_id=%s AND is_delete=1",
             (now, user_id, int(task_id)),
