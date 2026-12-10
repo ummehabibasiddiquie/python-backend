@@ -714,9 +714,21 @@ def get_task_sop():
         conn.commit()
         sop = _load_for_task(cursor, int(task_id), user_id)
         feedback = _load_feedback_for_task(cursor, int(task_id))
+        cursor.execute(
+            """
+            SELECT t.task_id, t.task_name, p.project_name
+            FROM task t
+            LEFT JOIN project p ON p.project_id = t.project_id
+            WHERE t.task_id=%s
+            LIMIT 1
+            """,
+            (int(task_id),),
+        )
+        task_info = cursor.fetchone() or None
         return api_response(200, "Task SOP loaded", {
             "sop": sop,
             "feedback": feedback,
+            "task_info": task_info,
             "notice": _notice_for(cursor, user_id, sop, feedback),
             "can_manage": _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")),
         })
