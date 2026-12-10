@@ -7,6 +7,10 @@ def log_api_call(api_name, user_id, device_id, device_type, api_call_time=None):
     try:
         if api_call_time is None:
             api_call_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # device_id / device_type are NOT NULL in api_call_logs. Web calls often omit them,
+        # so store a placeholder instead of dropping the row.
+        device_id = device_id or "web"
+        device_type = device_type or "web"
         cursor.execute(
             """
             INSERT INTO api_call_logs (api_name, user_id, device_id, device_type, timestamp)
