@@ -220,6 +220,7 @@ def can_manage_agent_tracker_without_clock(role_context: dict | None) -> bool:
     )
 
 
+
 def normalize_eod_column_name(name) -> str:
     """
     Normalize Excel/CSV headers so visually identical names merge correctly.
@@ -625,7 +626,7 @@ def add_tracker():
         device_id = form.get("device_id")
         device_type = form.get("device_type")
         api_call_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_api_call("add_tracker", user_id, device_id, device_type, api_call_time)
+        log_api_call("add_tracker", int(actor_id) if actor_id else user_id, device_id, device_type, api_call_time)
 
         return api_response(
             201,
@@ -883,7 +884,7 @@ def update_tracker():
         device_id = form.get("device_id")
         device_type = form.get("device_type")
         api_call_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_api_call("update_tracker", tracker["user_id"], device_id, device_type, api_call_time)
+        log_api_call("update_tracker", int(actor_id) if actor_id else tracker["user_id"], device_id, device_type, api_call_time)
 
         return api_response(200, "Tracker updated successfully")
 
@@ -978,7 +979,7 @@ def delete_tracker():
         device_id = data.get("device_id")
         device_type = data.get("device_type")
         api_call_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        log_api_call("delete_tracker", tracker["user_id"], device_id, device_type, api_call_time)
+        log_api_call("delete_tracker", int(actor_id) if actor_id else tracker["user_id"], device_id, device_type, api_call_time)
 
         return api_response(200, "Tracker deleted successfully")
 

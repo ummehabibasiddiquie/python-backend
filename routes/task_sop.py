@@ -328,6 +328,20 @@ def _ensure_table(cursor) -> None:
         )
         """
     )
+    cursor.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_sop_feedback (
+            feedback_id INT AUTO_INCREMENT PRIMARY KEY,
+            task_id INT NOT NULL,
+            feedback_date DATE NOT NULL,
+            feedback_text TEXT NOT NULL,
+            created_by INT NULL,
+            created_at DATETIME NULL,
+            is_delete TINYINT(1) NOT NULL DEFAULT 1,
+            INDEX idx_task_sop_feedback_task (task_id, feedback_date, feedback_id)
+        )
+        """
+    )
     today = today_str()
     cursor.execute(
         """
@@ -407,39 +421,83 @@ def _acked(cursor, user_id: int, task_id: int, ack_key: str) -> bool:
     return bool(cursor.fetchone())
 
 
-def _notice_for(cursor, user_id: int, sop):
-    if not sop:
-        return None
-    task_id = sop["task_id"]
+def _load_feedback_for_task(cursor, task_id: int) -> list:
+    cursor.execute(
+        """
+        SELECT f.feedback_id, f.task_id, f.feedback_date, f.feedback_text,
+               f.created_by, f.created_at, u.user_name AS created_by_name
+        FROM task_sop_feedback f
+        LEFT JOIN tfs_user u ON u.user_id = f.created_by
+        WHERE f.task_id=%s AND f.is_delete=1
+        ORDER BY f.feedback_date DESC, f.feedback_id DESC
+        """,
+        (int(task_id),),
+    )
+    items = []
+    for r in cursor.fetchall() or []:
+        row = dict(r)
+        fdate = row.get("feedback_date")
+        if hasattr(fdate, "strftime"):
+            row["feedback_date"] = fdate.strftime("%Y-%m-%d")
+            row["feedback_date_label"] = fdate.strftime("%d %b %Y")
+        else:
+            s = str(fdate or "")[:10]
+            row["feedback_date"] = s
+            row["feedback_date_label"] = _fmt_notice_date(s) or s
+        cat = row.get("created_at")
+        if isinstance(cat, datetime):
+            row["created_at"] = cat.strftime("%Y-%m-%d %H:%M:%S")
+        items.append(row)
+    return items
+
+
+def _notice_for(cursor, user_id: int, sop, feedback=None):
+    feedback = feedback or []
     items = []
     ack_keys = []
-    if sop.get("has_draft"):
-        is_new = not sop.get("has_approved")
-        when = sop.get("draft_updated_at") or sop.get("created_at")
-        key = f"draft:{when or sop['task_sop_id']}"
-        items.append({
-            "kind": "new" if is_new else "updated",
-            "date": _fmt_notice_date(when),
-        })
-        ack_keys.append(key)
-    live_at = sop.get("approved_at") or sop.get("created_at")
-    if sop.get("has_approved") and _within_7_days(live_at) and not sop.get("has_draft"):
-        approved_dt = _as_ist(sop.get("approved_at"))
-        created_dt = _as_ist(sop.get("created_at"))
-        is_update = bool(
-            approved_dt
-            and created_dt
-            and abs((approved_dt - created_dt).total_seconds()) > 60
-        )
-        key = f"live:{live_at or sop['task_sop_id']}"
-        items.append({
-            "kind": "updated" if is_update else "new",
-            "date": _fmt_notice_date(live_at),
-        })
-        ack_keys.append(key)
-    if not items:
+    if sop:
+        task_id = sop["task_id"]
+        if sop.get("has_draft"):
+            is_new = not sop.get("has_approved")
+            when = sop.get("draft_updated_at") or sop.get("created_at")
+            key = f"draft:{when or sop['task_sop_id']}"
+            items.append({
+                "kind": "new" if is_new else "updated",
+                "date": _fmt_notice_date(when),
+            })
+            ack_keys.append(key)
+        live_at = sop.get("approved_at") or sop.get("created_at")
+        if sop.get("has_approved") and _within_7_days(live_at) and not sop.get("has_draft"):
+            approved_dt = _as_ist(sop.get("approved_at"))
+            created_dt = _as_ist(sop.get("created_at"))
+            is_update = bool(
+                approved_dt
+                and created_dt
+                and abs((approved_dt - created_dt).total_seconds()) > 60
+            )
+            key = f"live:{live_at or sop['task_sop_id']}"
+            items.append({
+                "kind": "updated" if is_update else "new",
+                "date": _fmt_notice_date(live_at),
+            })
+            ack_keys.append(key)
+
+    latest_feedback = None
+    if feedback:
+        newest = feedback[0]
+        if _within_7_days(newest.get("feedback_date")) or _within_7_days(newest.get("created_at")):
+            latest_feedback = newest
+            ack_keys.append(f"feedback:{newest.get('feedback_id')}")
+
+    if not items and not latest_feedback:
         return None
-    return {"show": True, "ack_keys": ack_keys, "items": items}
+    return {
+        "show": True,
+        "ack_keys": ack_keys,
+        "items": items,
+        "latest_feedback": latest_feedback,
+        "feedback_count": len(feedback),
+    }
 
 
 def _fetch_sop_row(cursor, task_id: int):
@@ -655,9 +713,11 @@ def get_task_sop():
         _ensure_table(cursor)
         conn.commit()
         sop = _load_for_task(cursor, int(task_id), user_id)
+        feedback = _load_feedback_for_task(cursor, int(task_id))
         return api_response(200, "Task SOP loaded", {
             "sop": sop,
-            "notice": _notice_for(cursor, user_id, sop),
+            "feedback": feedback,
+            "notice": _notice_for(cursor, user_id, sop, feedback),
             "can_manage": _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")),
         })
     except Exception as exc:
@@ -1398,6 +1458,93 @@ def delete_task_sop():
     except Exception as exc:
         conn.rollback()
         return api_response(500, f"Failed to remove task SOP: {exc}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@task_sop_bp.route("/feedback/add", methods=["POST"])
+def add_task_sop_feedback():
+    data = request.get_json(silent=True) or {}
+    user_id, err = _require_user(data)
+    if err:
+        return err
+    task_id = data.get("task_id")
+    if not task_id:
+        return api_response(400, "task_id is required")
+    feedback_text = (data.get("feedback_text") or "").strip()
+    if not feedback_text:
+        return api_response(400, "Please enter the feedback or update text")
+    feedback_date = (data.get("feedback_date") or "").strip() or today_str()
+    try:
+        datetime.strptime(feedback_date[:10], "%Y-%m-%d")
+        feedback_date = feedback_date[:10]
+    except ValueError:
+        return api_response(400, "feedback_date must be YYYY-MM-DD")
+    if feedback_date > today_str():
+        return api_response(400, "Future dates are not allowed for updates and feedback")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        ctx = get_role_context(cursor, user_id)
+        if not _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")):
+            return api_response(403, "You do not have permission to add task feedback")
+        _ensure_table(cursor)
+        now = now_str()
+        cursor.execute(
+            """
+            INSERT INTO task_sop_feedback (task_id, feedback_date, feedback_text, created_by, created_at, is_delete)
+            VALUES (%s, %s, %s, %s, %s, 1)
+            """,
+            (int(task_id), feedback_date, feedback_text, user_id, now),
+        )
+        conn.commit()
+        feedback = _load_feedback_for_task(cursor, int(task_id))
+        return api_response(200, "Feedback added", {"feedback": feedback})
+    except Exception as exc:
+        conn.rollback()
+        return api_response(500, f"Failed to add feedback: {exc}")
+    finally:
+        cursor.close()
+        conn.close()
+
+
+@task_sop_bp.route("/feedback/delete", methods=["POST"])
+def delete_task_sop_feedback():
+    data = request.get_json(silent=True) or {}
+    user_id, err = _require_user(data)
+    if err:
+        return err
+    feedback_id = data.get("feedback_id")
+    if not feedback_id:
+        return api_response(400, "feedback_id is required")
+
+    conn = get_db_connection()
+    cursor = conn.cursor(dictionary=True)
+    try:
+        ctx = get_role_context(cursor, user_id)
+        if not _can_manage(ctx.get("user_role_name"), ctx.get("user_role_id")):
+            return api_response(403, "You do not have permission to delete task feedback")
+        _ensure_table(cursor)
+        cursor.execute(
+            "SELECT task_id FROM task_sop_feedback WHERE feedback_id=%s AND is_delete=1 LIMIT 1",
+            (int(feedback_id),),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return api_response(404, "Feedback entry not found")
+        task_id = int(row["task_id"])
+        cursor.execute(
+            "UPDATE task_sop_feedback SET is_delete=0 WHERE feedback_id=%s",
+            (int(feedback_id),),
+        )
+        conn.commit()
+        feedback = _load_feedback_for_task(cursor, task_id)
+        return api_response(200, "Feedback removed", {"feedback": feedback})
+    except Exception as exc:
+        conn.rollback()
+        return api_response(500, f"Failed to delete feedback: {exc}")
     finally:
         cursor.close()
         conn.close()
